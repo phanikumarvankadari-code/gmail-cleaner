@@ -1,0 +1,6 @@
+google-api-python-client>=2.100
+google-auth-oauthlib>=1.2
+google-auth-httplib2>=0.2
+requests>=2.31
+click>=8.1
+tqdm>=4.66

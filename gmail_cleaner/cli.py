@@ -1,0 +1,123 @@
+"""CLI entry point: python -m gmail_cleaner <command>. Read-only / dry-run by default."""
+from __future__ import annotations
+
+import click
+
+from . import db
+from .ratelimit import RateLimiter
+
+
+def _client(ctx):
+    from .auth import get_service
+    from .gmailapi import GmailClient
+    o = ctx.obj
+    service = get_service(o["credentials"], o["token"])
+    return GmailClient(service, RateLimiter(o["rate"]))
+
+
+@click.group()
+@click.option("--db", "db_path", default="gmail.db", show_default=True)
+@click.option("--credentials", default="credentials.json", show_default=True)
+@click.option("--token", default="token.json", show_default=True)
+@click.option("--rate", default=200.0, show_default=True, help="Quota units/sec (Gmail allows ~250/user).")
+@click.pass_context
+def main(ctx, db_path, credentials, token, rate):
+    """Clean up a very large Gmail mailbox. No LLM calls; dry-run by default."""
+    ctx.obj = {"db": db_path, "credentials": credentials, "token": token, "rate": rate}
+
+
+@main.command()
+@click.option("--limit", type=int, help="Stop after N new messages (try 50000 first).")
+@click.option("--query", help="Gmail search query, e.g. 'older_than:1y'.")
+@click.option("--batch-size", default=50, show_default=True, type=click.IntRange(1, 100))
+@click.pass_context
+def scan(ctx, limit, query, batch_size):
+    """Read-only: index message headers into SQLite. Resumable; re-run to continue."""
+    from .scan import run_scan
+    conn = db.connect(ctx.obj["db"])
+    try:
+        res = run_scan(_client(ctx), conn, query=query, limit=limit, batch_size=batch_size)
+    except KeyboardInterrupt:
+        raise click.ClickException("Interrupted. Progress is checkpointed; re-run `scan` to resume.")
+    click.echo(f"fetched={res['fetched']} already_known={res['skipped']} deleted_meanwhile={res['gone']}")
+
+
+@main.command()
+@click.option("--out", default="senders.csv", show_default=True)
+@click.pass_context
+def report(ctx, out):
+    """Write senders.csv ranked by message count (keeps any action/older_than you already entered)."""
+    from .cluster import run_cluster
+    from .report import write_report
+    conn = db.connect(ctx.obj["db"])
+    if not conn.execute("SELECT 1 FROM sender_info LIMIT 1").fetchone():
+        run_cluster(conn)  # fills company/top_keywords hints
+    click.echo(f"wrote {write_report(conn, out)} senders to {out}")
+
+
+@main.command()
+@click.pass_context
+def cluster(ctx):
+    """Group each sender's subjects into templates and extract top keywords."""
+    from .cluster import run_cluster
+    click.echo(f"{run_cluster(db.connect(ctx.obj['db']))} sender/template clusters")
+
+
+@main.command()
+@click.option("--backend", type=click.Choice(["rules", "laya"]), default="rules", show_default=True)
+@click.option("--min-confidence", default=0.6, show_default=True)
+@click.pass_context
+def suggest(ctx, backend, min_confidence):
+    """Fill suggested_action/confidence (run `cluster` first, then `report` to refresh the CSV)."""
+    from .suggest import run_suggest
+    conn = db.connect(ctx.obj["db"])
+    try:
+        n = run_suggest(conn, backend, min_confidence)
+    except NotImplementedError as exc:
+        raise click.ClickException(str(exc))
+    click.echo(f"{n} suggestions stored; run `report` to add them to senders.csv")
+
+
+@main.command()
+@click.argument("csv_path", default="senders.csv")
+@click.option("--execute", is_flag=True, help="Actually make changes. Without it, only prints counts.")
+@click.option("--include-starred", is_flag=True, help="Allow trash/archive of starred messages.")
+@click.pass_context
+def apply(ctx, csv_path, execute, include_starred):
+    """Apply the `action` column: trash, archive, unsub, filter, filter:trash, label:<name>, keep."""
+    from .apply import load_plan, run_apply
+    conn = db.connect(ctx.obj["db"])
+    try:
+        plan = load_plan(csv_path)
+    except ValueError as exc:
+        raise click.ClickException(str(exc))
+    if not plan:
+        raise click.ClickException("No rows with an action. Fill the `action` column in the CSV first.")
+    client = _client(ctx) if execute else None
+    s = run_apply(client, conn, plan, execute=execute, include_starred=include_starred)
+    click.echo(("EXECUTED" if execute else "DRY RUN (nothing changed)") + f"  run_id={s.run_id}")
+    for action, (senders, msgs) in sorted(s.counts.items()):
+        click.echo(f"  {action:<14} senders={senders:<6} messages={msgs}")
+    for sender, target in s.manual_unsub:
+        click.echo(f"  manual unsubscribe: {sender} -> {target}")
+    if not execute:
+        click.echo("Re-run with --execute to apply. Counts come from the local DB; re-scan if it is stale.")
+
+
+@main.command()
+@click.argument("run_id")
+@click.option("--execute", is_flag=True)
+@click.pass_context
+def undo(ctx, run_id, execute):
+    """Reverse a previous apply run (untrash, restore labels, delete filters)."""
+    from .apply import run_undo
+    conn = db.connect(ctx.obj["db"])
+    try:
+        out = run_undo(_client(ctx) if execute else None, conn, run_id, execute)
+    except ValueError as exc:
+        raise click.ClickException(str(exc))
+    click.echo(("UNDONE" if execute else "DRY RUN") + f"  {out}")
+
+
+if __name__ == "__main__":
+    main()

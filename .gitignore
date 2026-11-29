@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+credentials.json
+token.json
+*.db
+*.db-wal
+*.db-shm
+senders.csv
+.DS_Store

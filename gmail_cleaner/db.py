@@ -16,7 +16,13 @@ CREATE TABLE IF NOT EXISTS messages (
     has_list_unsub INTEGER NOT NULL DEFAULT 0,
     has_one_click INTEGER NOT NULL DEFAULT 0,
     size_estimate INTEGER,
-    list_unsub TEXT
+    list_unsub TEXT,
+    has_attachment INTEGER NOT NULL DEFAULT 0,
+    protected INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender_email);
 CREATE TABLE IF NOT EXISTS clusters (
@@ -59,7 +65,28 @@ def connect(path: str) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Add columns introduced after a database was first created."""
+    have = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+    for col in ("has_attachment", "protected"):
+        if col not in have:
+            conn.execute(f"ALTER TABLE messages ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
+    conn.commit()
+
+
+def get_meta(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    with conn:
+        conn.execute("INSERT INTO meta (key, value) VALUES (?,?) "
+                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
 
 def chunks(seq, n: int) -> Iterator[list]:

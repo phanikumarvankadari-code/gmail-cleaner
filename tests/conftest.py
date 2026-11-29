@@ -23,7 +23,11 @@ class FakeClient:
     def profile_total(self):
         return len(self.messages)
 
+    query_results: dict = {}
+
     def list_ids(self, query, page_token):
+        if query in self.query_results:  # canned Gmail-search answers for protect tests
+            return list(self.query_results[query]), None
         start = int(page_token or 0)
         ids = [m["id"] for m in self.messages[start:start + self.page_size]]
         nxt = start + self.page_size

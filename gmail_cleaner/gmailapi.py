@@ -19,6 +19,14 @@ RETRY_STATUS = {429, 500, 502, 503, 504}
 META_HEADERS = ["From", "Subject", "Date", "List-Unsubscribe", "List-Unsubscribe-Post"]
 GET_FIELDS = "id,threadId,labelIds,sizeEstimate,internalDate,payload/headers"
 MAX_TRIES = 7
+MIN_BATCH = 2
+QUOTA_WAIT = 65.0  # seconds: outlast Gmail's per-minute quota window
+MAX_QUOTA_WAITS = 8  # about 9 minutes of waiting before giving up
+
+
+def _is_minute_quota(exc: BaseException) -> bool:
+    content = getattr(exc, "content", b"") or b""
+    return isinstance(exc, HttpError) and b"per minute" in content.lower()
 
 
 def is_retryable(exc: BaseException) -> bool:
@@ -38,15 +46,22 @@ def retry_call(fn, *, max_tries: int = MAX_TRIES, base: float = 1.0, cap: float 
         except Exception as exc:  # noqa: BLE001 - re-raised unless retryable
             if not is_retryable(exc) or attempt == max_tries - 1:
                 raise
-            sleep(min(cap, base * 2 ** attempt) * (0.5 + random.random() / 2))
+            if _is_minute_quota(exc):
+                sleep(QUOTA_WAIT * (0.9 + random.random() * 0.2))
+            else:
+                sleep(min(cap, base * 2 ** attempt) * (0.5 + random.random() / 2))
 
 
 class GmailClient:
-    def __init__(self, service, limiter: RateLimiter, sleep=time.sleep):
+    def __init__(self, service, limiter: RateLimiter, sleep=time.sleep, start_batch: int = 10,
+                 max_batch: int = 50):
         self.service = service
         self.limiter = limiter
         self._sleep = sleep
         self._labels: dict[str, str] | None = None
+        self.max_batch = max_batch
+        self.batch_cap = min(start_batch, max_batch)
+        self._clean = 0
 
     # -- helpers -------------------------------------------------------------
     def _call(self, request_factory, cost: float):
@@ -83,13 +98,40 @@ class GmailClient:
         return [m["id"] for m in resp.get("messages", [])], resp.get("nextPageToken")
 
     def fetch_metadata(self, ids: list[str]) -> tuple[dict[str, dict], set[str]]:
-        """Batched messages.get. Retries only failed sub-requests. Returns (results, gone_ids)."""
+        """Batched messages.get, split into sub-batches no bigger than the adaptive concurrency cap.
+
+        Gmail rejects bursts with 429 'Too many concurrent requests for user' long before the
+        quota-units limit, so the cap halves on a 429 and grows by 1 after clean sub-batches.
+        """
         results: dict[str, dict] = {}
         gone: set[str] = set()
+        i = 0
+        while i < len(ids):
+            part = ids[i:i + self.batch_cap]
+            i += len(part)
+            r, g, throttled = self._fetch_chunk(part)
+            results.update(r)
+            gone |= g
+            if throttled:
+                self.batch_cap = max(MIN_BATCH, self.batch_cap // 2)
+                self._clean = 0
+            else:
+                self._clean += 1
+                if self._clean >= 5 and self.batch_cap < self.max_batch:
+                    self.batch_cap += 1
+                    self._clean = 0
+        return results, gone
+
+    def _fetch_chunk(self, ids: list[str]) -> tuple[dict[str, dict], set[str], bool]:
+        """One batch with retries of only the failed sub-requests. Returns (results, gone, saw_429)."""
+        results: dict[str, dict] = {}
+        gone: set[str] = set()
+        throttled = False
+        last_err: dict[str, BaseException] = {}
         pending = list(ids)
-        for attempt in range(MAX_TRIES):
-            if not pending:
-                break
+        tries = quota_waits = 0
+        while pending:
+            minute_quota = [False]
             retry: list[str] = []
             fatal: list[BaseException] = []
 
@@ -101,6 +143,9 @@ class GmailClient:
                         gone.add(mid)
                     elif is_retryable(exception):
                         retry.append(mid)
+                        last_err[mid] = exception
+                        if _is_minute_quota(exception):
+                            minute_quota[0] = True
                     else:
                         fatal.append(exception)
                 return cb
@@ -121,12 +166,36 @@ class GmailClient:
             if fatal:
                 raise fatal[0]
             pending = list(dict.fromkeys(retry))
-            if pending:
-                self.limiter.penalize()
-                self._sleep(min(64.0, 2.0 ** attempt) * (0.5 + random.random() / 2))
+            if not pending:
+                break
+            throttled = True
+            self.limiter.penalize()
+            # shrink the retry batch too, so retries don't hit the same concurrency wall
+            if len(pending) > self.batch_cap:
+                pending, extra = pending[:self.batch_cap], pending[self.batch_cap:]
+                r2, g2, _ = self._fetch_chunk(extra)
+                results.update(r2)
+                gone |= g2
+            if minute_quota[0]:
+                # Per-minute quota: short backoff is useless. Wait out the window and run slower.
+                quota_waits += 1
+                if quota_waits > MAX_QUOTA_WAITS:
+                    break
+                self.limiter.slow_down()
+                self._sleep(QUOTA_WAIT * (0.9 + random.random() * 0.2))
+            else:
+                tries += 1
+                if tries >= MAX_TRIES:
+                    break
+                self._sleep(min(64.0, 2.0 ** tries) * (0.5 + random.random() / 2))
         if pending:
-            raise RuntimeError(f"{len(pending)} messages still failing after {MAX_TRIES} tries; re-run scan to resume")
-        return results, gone
+            sample = last_err.get(pending[0])
+            detail = (getattr(sample, "content", None) or repr(sample))
+            detail = detail.decode("utf-8", "replace") if isinstance(detail, bytes) else str(detail)
+            raise RuntimeError(
+                f"{len(pending)} messages still failing after {MAX_TRIES} tries "
+                f"(e.g. {pending[0]}: {' '.join(detail.split())[:300]}); re-run scan to resume")
+        return results, gone, throttled
 
     # -- mutations -----------------------------------------------------------
     def batch_modify(self, ids: list[str], add: list[str], remove: list[str]) -> None:

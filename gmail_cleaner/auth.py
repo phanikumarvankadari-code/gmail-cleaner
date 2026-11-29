@@ -14,7 +14,12 @@ SCOPES = [
 ]
 
 
-def get_service(credentials_path: str = "credentials.json", token_path: str = "token.json"):
+class AuthRequired(RuntimeError):
+    """Interactive sign-in is needed but the caller (e.g. cron) must not open a browser."""
+
+
+def get_service(credentials_path: str = "credentials.json", token_path: str = "token.json",
+                interactive: bool = True):
     creds = None
     if os.path.exists(token_path):
         creds = Credentials.from_authorized_user_file(token_path, SCOPES)
@@ -22,6 +27,9 @@ def get_service(credentials_path: str = "credentials.json", token_path: str = "t
         if creds and creds.expired and creds.refresh_token:
             creds.refresh(Request())
         else:
+            if not interactive:
+                raise AuthRequired(
+                    "No valid token. Run `python -m gmail_cleaner scan --limit 1` once by hand to sign in.")
             if not os.path.exists(credentials_path):
                 raise FileNotFoundError(
                     f"{credentials_path} not found. Create an OAuth 'Desktop app' client in "

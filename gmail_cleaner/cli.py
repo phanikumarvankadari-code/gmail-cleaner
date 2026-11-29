@@ -34,12 +34,64 @@ def main(ctx, db_path, credentials, token, rate):
 def scan(ctx, limit, query, batch_size):
     """Read-only: index message headers into SQLite. Resumable; re-run to continue."""
     from .scan import run_scan
+    from .scheduled import LockHeld, file_lock
     conn = db.connect(ctx.obj["db"])
     try:
-        res = run_scan(_client(ctx), conn, query=query, limit=limit, batch_size=batch_size)
+        with file_lock(ctx.obj["db"] + ".lock"):
+            res = run_scan(_client(ctx), conn, query=query, limit=limit, batch_size=batch_size)
+    except LockHeld:
+        raise click.ClickException("Another scan (maybe the scheduled one) is running. Try again later.")
     except KeyboardInterrupt:
         raise click.ClickException("Interrupted. Progress is checkpointed; re-run `scan` to resume.")
     click.echo(f"fetched={res['fetched']} already_known={res['skipped']} deleted_meanwhile={res['gone']}")
+
+
+@main.command()
+@click.option("--log-dir", default="logs", show_default=True)
+@click.option("--max-minutes", default=60.0, show_default=True, help="Stop cleanly after this long; resumes next run.")
+@click.option("--max-failures", default=3, show_default=True, help="Consecutive failures before auto-pause.")
+@click.pass_context
+def scheduled(ctx, log_dir, max_minutes, max_failures):
+    """For cron: read-only scan + protect with a lock, pause switch, circuit breaker, log and backup.
+
+    Never trashes, archives, unsubscribes or creates filters, and never opens a browser.
+    """
+    from .scheduled import run_scheduled
+
+    def factory():
+        from .auth import get_service
+        from .gmailapi import GmailClient
+        o = ctx.obj
+        return GmailClient(get_service(o["credentials"], o["token"], interactive=False), RateLimiter(o["rate"]))
+
+    raise SystemExit(run_scheduled(ctx.obj["db"], factory, log_dir=log_dir,
+                                   max_minutes=max_minutes, max_failures=max_failures))
+
+
+@main.command()
+@click.pass_context
+def status(ctx):
+    """Show scheduled-run health: pause state, last success, failures, database size."""
+    from .scheduled import pause_file
+    conn = db.connect(ctx.obj["db"])
+    pf = pause_file(ctx.obj["db"])
+    click.echo(f"state:                 {'PAUSED - ' + pf.read_text().strip() if pf.exists() else 'active'}")
+    click.echo(f"last successful run:   {db.get_meta(conn, 'last_success') or 'never'}")
+    click.echo(f"consecutive failures:  {db.get_meta(conn, 'consecutive_failures') or 0}")
+    click.echo(f"messages in database:  {conn.execute('SELECT COUNT(*) FROM messages').fetchone()[0]}")
+
+
+@main.command()
+@click.pass_context
+def resume(ctx):
+    """Clear the PAUSE switch and failure counter so scheduled runs start again."""
+    from .scheduled import pause_file
+    conn = db.connect(ctx.obj["db"])
+    pf = pause_file(ctx.obj["db"])
+    if pf.exists():
+        pf.unlink()
+    db.set_meta(conn, "consecutive_failures", "0")
+    click.echo("resumed")
 
 
 @main.command()
@@ -79,11 +131,34 @@ def suggest(ctx, backend, min_confidence):
 
 
 @main.command()
+@click.option("--file", "rules_file", default="protect.txt", show_default=True,
+              help="Optional extra rules (sender:, domain:, keyword:, query:). See protect.example.txt.")
+@click.pass_context
+def protect(ctx, rules_file):
+    """Flag messages that must never be trashed: attachments, sent mail, Photos/Drive shares, your rules.
+
+    Run after `scan` finishes (and again after any new scan). Uses Gmail search, so it is cheap.
+    """
+    from .protect import run_protect
+    conn = db.connect(ctx.obj["db"])
+    try:
+        res = run_protect(_client(ctx), conn, rules_file)
+    except ValueError as exc:
+        raise click.ClickException(str(exc))
+    total = res.pop("protected_total")
+    for name, n in res.items():
+        click.echo(f"  {name:<40} {n}")
+    click.echo(f"{total} messages protected from trash (of {conn.execute('SELECT COUNT(*) FROM messages').fetchone()[0]} scanned)")
+
+
+@main.command()
 @click.argument("csv_path", default="senders.csv")
 @click.option("--execute", is_flag=True, help="Actually make changes. Without it, only prints counts.")
 @click.option("--include-starred", is_flag=True, help="Allow trash/archive of starred messages.")
+@click.option("--include-protected", is_flag=True, help="Allow trashing protected messages (attachments etc).")
+@click.option("--skip-protect-check", is_flag=True, help="Execute even if `protect` is missing or stale.")
 @click.pass_context
-def apply(ctx, csv_path, execute, include_starred):
+def apply(ctx, csv_path, execute, include_starred, include_protected, skip_protect_check):
     """Apply the `action` column: trash, archive, unsub, filter, filter:trash, label:<name>, keep."""
     from .apply import load_plan, run_apply
     conn = db.connect(ctx.obj["db"])
@@ -93,11 +168,22 @@ def apply(ctx, csv_path, execute, include_starred):
         raise click.ClickException(str(exc))
     if not plan:
         raise click.ClickException("No rows with an action. Fill the `action` column in the CSV first.")
+    if any(p.action == "trash" for p in plan) and not include_protected:
+        from .protect import protect_staleness
+        problem = protect_staleness(conn)
+        if problem and execute and not skip_protect_check:
+            raise click.ClickException(
+                f"Refusing to trash: {problem}. Run `protect` first (or pass --skip-protect-check).")
+        if problem:
+            click.echo(f"WARNING: {problem}. Protected messages may not be skipped yet.", err=True)
     client = _client(ctx) if execute else None
-    s = run_apply(client, conn, plan, execute=execute, include_starred=include_starred)
+    s = run_apply(client, conn, plan, execute=execute, include_starred=include_starred,
+                  include_protected=include_protected)
     click.echo(("EXECUTED" if execute else "DRY RUN (nothing changed)") + f"  run_id={s.run_id}")
     for action, (senders, msgs) in sorted(s.counts.items()):
         click.echo(f"  {action:<14} senders={senders:<6} messages={msgs}")
+    if s.protected_skipped:
+        click.echo(f"  kept safe (protected, not trashed): {s.protected_skipped} messages")
     for sender, target in s.manual_unsub:
         click.echo(f"  manual unsubscribe: {sender} -> {target}")
     if not execute:

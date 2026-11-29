@@ -195,3 +195,234 @@ def test_bad_plan_rejected(tmp_path):
         ap.load_plan(write_plan(tmp_path, [["a@b.com", "delete-forever", ""]]))
     with pytest.raises(ValueError, match="older_than"):
         ap.load_plan(write_plan(tmp_path, [["a@b.com", "trash", "soon"]]))
+
+
+# ---- real client: Gmail's concurrency limit -----------------------------------
+class _Req:
+    def __init__(self, mid):
+        self.mid = mid
+
+
+class _Batch:
+    def __init__(self, svc):
+        self.svc, self.items = svc, []
+
+    def add(self, req, request_id, callback):
+        self.items.append((req.mid, callback))
+
+    def execute(self):
+        self.svc.batch_sizes.append(len(self.items))
+        for n, (mid, cb) in enumerate(self.items):
+            if len(self.items) > self.svc.limit and n >= self.svc.limit:  # over the concurrency wall
+                cb(mid, None, http_err(429, b"Too many concurrent requests for user."))
+            else:
+                cb(mid, {"id": mid}, None)
+
+
+class _FakeService:
+    def __init__(self, limit):
+        self.limit, self.batch_sizes = limit, []
+
+    def new_batch_http_request(self):
+        return _Batch(self)
+
+    def users(self):
+        return self
+
+    def messages(self):
+        return self
+
+    def get(self, id, **kw):
+        return _Req(id)
+
+
+def test_fetch_metadata_adapts_to_concurrency_limit():
+    from gmail_cleaner.gmailapi import GmailClient
+    svc = _FakeService(limit=8)
+    client = GmailClient(svc, RateLimiter(1e9), sleep=lambda s: None, start_batch=50, max_batch=50)
+    ids = [f"m{i}" for i in range(200)]
+    results, gone = client.fetch_metadata(ids)
+    assert set(results) == set(ids) and not gone
+    assert client.batch_cap <= 12  # shrank from 50 toward the real limit
+    assert max(svc.batch_sizes[-5:]) <= 12  # and later batches stay under the wall
+
+
+# ---- protection layer ---------------------------------------------------------
+from gmail_cleaner import protect  # noqa: E402
+
+
+def _protect_fixture(conn):
+    msgs = [make_msg(i, sender="promo@shop.com", subject=f"Sale {i}") for i in range(10)]   # m0..m9
+    msgs += [make_msg(20, sender="me@gmail.com", subject="scan", labels=("SENT",))]
+    msgs += [make_msg(30, sender="friend@x.org", subject="My Passport copy")]
+    scan.run_scan(FakeClient(msgs, page_size=50), conn, show_progress=False)
+
+
+def test_protect_flags_attachments_sent_photos_and_rules(conn, tmp_path):
+    _protect_fixture(conn)
+    rules = tmp_path / "protect.txt"
+    rules.write_text("# mine\nkeyword:passport\ndomain:shop.com  # whole domain\nquery:from:bank\n")
+    c = FakeClient([])
+    c.query_results = {
+        "has:attachment": ["m1", "m2"],
+        next(q for n, q in protect.DEFAULT_QUERIES if n == "google-photos"): ["m3"],
+        "from:bank": [],
+    }
+    res = protect.run_protect(c, conn, str(rules))
+    flagged = {r["id"] for r in conn.execute("SELECT id FROM messages WHERE protected=1")}
+    assert {"m1", "m2", "m3", "m20", "m30"} <= flagged  # attachment, photos, SENT, keyword
+    assert len(flagged) == 12  # domain rule protects all 10 promo@shop.com + SENT + keyword
+    assert res["protected_total"] == 12 and res["attachments"] == 2
+    assert {r["id"] for r in conn.execute("SELECT id FROM messages WHERE has_attachment=1")} == {"m1", "m2"}
+    # recompute from scratch: dropping the rules file un-protects the domain
+    protect.run_protect(c, conn, None)
+    assert conn.execute("SELECT COUNT(*) FROM messages WHERE protected=1").fetchone()[0] == 4  # m1 m2 m3 + Sent
+
+
+def test_apply_skips_protected_for_trash_not_archive(conn, tmp_path):
+    _protect_fixture(conn)
+    c = FakeClient([])
+    c.query_results = {"has:attachment": ["m1", "m2"]}
+    protect.run_protect(c, conn, None)
+    plan = ap.load_plan(write_plan(tmp_path, [["promo@shop.com", "trash", ""]]))
+    s = ap.run_apply(c, conn, plan, execute=True)
+    assert s.counts["trash"][1] == 8 and s.protected_skipped == 2
+    assert conn.execute("SELECT COUNT(*) FROM messages WHERE label_ids LIKE '%,TRASH,%'").fetchone()[0] == 8
+    # override flag trashes the rest
+    s2 = ap.run_apply(c, conn, plan, execute=True, include_protected=True)
+    assert s2.counts["trash"][1] == 2
+    # archive ignores protection (nothing leaves the mailbox)
+    other = ap.load_plan(write_plan(tmp_path, [["friend@x.org", "archive", ""]]))
+    assert ap.run_apply(c, conn, other, execute=False).counts["archive"][1] == 1
+
+
+def test_staleness_detection_and_bad_rules(conn, tmp_path):
+    _protect_fixture(conn)
+    assert "never been run" in protect.protect_staleness(conn)
+    protect.run_protect(FakeClient([]), conn, None)
+    assert protect.protect_staleness(conn) is None
+    scan.run_scan(FakeClient([make_msg(99)], page_size=5), conn, show_progress=False)
+    assert "re-run" in protect.protect_staleness(conn)
+    bad = tmp_path / "bad.txt"
+    bad.write_text("whatever:thing\n")
+    with pytest.raises(ValueError, match="line 1"):
+        protect.parse_rules(str(bad))
+
+
+def test_old_database_is_migrated(tmp_path):
+    import sqlite3
+    path = str(tmp_path / "old.db")
+    raw = sqlite3.connect(path)
+    raw.execute("CREATE TABLE messages (id TEXT PRIMARY KEY, thread_id TEXT, sender_email TEXT NOT NULL, "
+                "sender_name TEXT, subject TEXT, date_ts INTEGER, label_ids TEXT NOT NULL DEFAULT ',', "
+                "has_list_unsub INTEGER NOT NULL DEFAULT 0, has_one_click INTEGER NOT NULL DEFAULT 0, "
+                "size_estimate INTEGER, list_unsub TEXT)")
+    raw.execute("INSERT INTO messages (id, sender_email) VALUES ('a', 'x@y.com')")
+    raw.commit(); raw.close()
+    conn = db.connect(path)
+    row = conn.execute("SELECT protected, has_attachment FROM messages").fetchone()
+    assert tuple(row) == (0, 0)
+
+
+# ---- per-minute quota handling --------------------------------------------------
+class _QuotaService(_FakeService):
+    """Rejects the first `fail_batches` batches with Gmail's per-minute 403."""
+
+    def __init__(self, fail_batches):
+        super().__init__(limit=10_000)
+        self.fail_batches = fail_batches
+
+    def new_batch_http_request(self):
+        svc = self
+        b = _Batch(self)
+        orig = b.execute
+
+        def execute():
+            if len(svc.batch_sizes) < svc.fail_batches:
+                svc.batch_sizes.append(len(b.items))
+                for mid, cb in b.items:
+                    cb(mid, None, http_err(403, b'{"message": "Quota exceeded ... Units per minute per user", '
+                                                b'"reason": "rateLimitExceeded"}'))
+            else:
+                orig()
+        b.execute = execute
+        return b
+
+
+def test_minute_quota_waits_a_minute_and_slows_down():
+    from gmail_cleaner.gmailapi import GmailClient, QUOTA_WAIT
+    slept = []
+    limiter = RateLimiter(200, sleep=lambda s: None)
+    client = GmailClient(_QuotaService(fail_batches=2), limiter, sleep=slept.append)
+    results, gone = client.fetch_metadata([f"m{i}" for i in range(5)])
+    assert len(results) == 5
+    assert sum(1 for s in slept if s >= QUOTA_WAIT * 0.9) == 2  # one full-minute wait per rejection
+    assert limiter.rate == 50  # 200 -> 100 -> 50
+
+
+def test_minute_quota_gives_up_eventually_with_clear_error():
+    from gmail_cleaner.gmailapi import GmailClient
+    client = GmailClient(_QuotaService(fail_batches=10 ** 6), RateLimiter(200, sleep=lambda s: None),
+                         sleep=lambda s: None)
+    with pytest.raises(RuntimeError, match="per minute"):
+        client.fetch_metadata(["m1"])
+
+
+# ---- scheduled (cron) runner ----------------------------------------------------
+from gmail_cleaner import scheduled as sch  # noqa: E402
+from gmail_cleaner.auth import AuthRequired  # noqa: E402
+
+
+def _sched(tmp_path, factory, **kw):
+    return sch.run_scheduled(str(tmp_path / "g.db"), factory, log_dir=str(tmp_path / "logs"),
+                             rules_file=None, **kw)
+
+
+def _log(tmp_path):
+    return (tmp_path / "logs" / "gmail_cleaner.log").read_text()
+
+
+def test_scheduled_success_logs_backs_up_and_resets_failures(tmp_path):
+    msgs = [make_msg(i) for i in range(5)]
+    assert _sched(tmp_path, lambda: FakeClient(msgs, page_size=50)) == 0
+    conn = db.connect(str(tmp_path / "g.db"))
+    assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 5
+    assert db.get_meta(conn, "consecutive_failures") == "0" and db.get_meta(conn, "last_success")
+    assert list((tmp_path / "backups").glob("g-*.db"))
+    assert "ok: fetched=5" in _log(tmp_path)
+
+
+def test_scheduled_respects_pause_and_lock(tmp_path):
+    called = []
+    factory = lambda: called.append(1) or FakeClient([])  # noqa: E731
+    (tmp_path / "PAUSE").write_text("manual\n")
+    assert _sched(tmp_path, factory) == 0 and not called and "PAUSED" in _log(tmp_path)
+    (tmp_path / "PAUSE").unlink()
+    with sch.file_lock(str(tmp_path / "g.db.lock")):  # a manual scan is running
+        assert _sched(tmp_path, factory) == 0
+    assert not called and "skipped" in _log(tmp_path)
+
+
+def test_scheduled_circuit_breaker_trips_after_three_failures(tmp_path):
+    def boom():
+        raise RuntimeError("gmail is down")
+
+    assert [_sched(tmp_path, boom) for _ in range(3)] == [1, 1, 1]
+    assert (tmp_path / "PAUSE").exists() and "circuit breaker" in (tmp_path / "PAUSE").read_text()
+    called = []
+    assert _sched(tmp_path, lambda: called.append(1)) == 0 and not called  # now paused
+
+
+def test_scheduled_auth_failure_pauses_immediately(tmp_path):
+    def need_login():
+        raise AuthRequired("No valid token")
+
+    assert _sched(tmp_path, need_login) == 2
+    assert "auth" in (tmp_path / "PAUSE").read_text()
+
+
+def test_scheduled_runtime_cap_stops_cleanly(tmp_path):
+    msgs = [make_msg(i) for i in range(20)]
+    assert _sched(tmp_path, lambda: FakeClient(msgs, page_size=50), max_minutes=-1) == 0
+    assert "stopped_early=True" in _log(tmp_path)
+    assert not (tmp_path / "PAUSE").exists()

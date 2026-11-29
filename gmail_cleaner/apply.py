@@ -34,6 +34,7 @@ class Summary:
     counts: dict = field(default_factory=dict)  # action -> [senders, messages]
     manual_unsub: list = field(default_factory=list)  # (sender, target) needing a human
     run_id: str = ""
+    protected_skipped: int = 0  # messages left alone because protect flagged them
 
     def add(self, action: str, messages: int) -> None:
         c = self.counts.setdefault(action, [0, 0])
@@ -77,15 +78,22 @@ def load_plan(path: str, now: float | None = None) -> list[PlanRow]:
     return rows
 
 
-def _select(conn, sender: str, extra: str, cutoff: int | None, include_starred: bool) -> list[sqlite3.Row]:
-    sql = f"SELECT id, label_ids LIKE '%,INBOX,%' AS had_inbox FROM messages WHERE sender_email=? AND {extra}"
+def _select(conn, sender: str, extra: str, cutoff: int | None, include_starred: bool,
+            include_protected: bool = True) -> tuple[list[sqlite3.Row], int]:
+    """Returns (rows to act on, number skipped because they are protected)."""
+    where = f"sender_email=? AND {extra}"
     args: list = [sender]
     if cutoff is not None:
-        sql += " AND date_ts < ?"
+        where += " AND date_ts < ?"
         args.append(cutoff)
     if not include_starred:
-        sql += " AND label_ids NOT LIKE '%,STARRED,%'"
-    return conn.execute(sql, args).fetchall()
+        where += " AND label_ids NOT LIKE '%,STARRED,%'"
+    cols = "id, label_ids LIKE '%,INBOX,%' AS had_inbox"
+    if include_protected:
+        return conn.execute(f"SELECT {cols} FROM messages WHERE {where}", args).fetchall(), 0
+    rows = conn.execute(f"SELECT {cols} FROM messages WHERE {where} AND protected=0", args).fetchall()
+    skipped = conn.execute(f"SELECT COUNT(*) FROM messages WHERE {where} AND protected=1", args).fetchone()[0]
+    return rows, skipped
 
 
 def _log(conn, run_id, action, rows, detail=None):
@@ -133,7 +141,8 @@ def default_post(url: str) -> int:
 
 
 def run_apply(client, conn: sqlite3.Connection, plan: list[PlanRow], execute: bool = False,
-              include_starred: bool = False, http_post=default_post, run_id: str | None = None) -> Summary:
+              include_starred: bool = False, http_post=default_post, run_id: str | None = None,
+              include_protected: bool = False) -> Summary:
     s = Summary(run_id=run_id or uuid.uuid4().hex[:12])
     order = {"unsub": 0}
     # unsub first (stop the inflow), then label/archive/trash, filters last
@@ -162,11 +171,14 @@ def run_apply(client, conn: sqlite3.Connection, plan: list[PlanRow], execute: bo
                 _log(conn, s.run_id, kind, [{"id": None, "had_inbox": 0}], fid)
             continue
         if kind == "trash":
-            rows = _select(conn, p.sender, "label_ids NOT LIKE '%,TRASH,%'", p.cutoff, include_starred)
+            # protection applies to trash only: archive/label never remove a message from your mailbox
+            rows, skipped = _select(conn, p.sender, "label_ids NOT LIKE '%,TRASH,%'", p.cutoff,
+                                    include_starred, include_protected=include_protected)
+            s.protected_skipped += skipped
         elif kind == "archive":
-            rows = _select(conn, p.sender, "label_ids LIKE '%,INBOX,%'", p.cutoff, include_starred)
+            rows, _ = _select(conn, p.sender, "label_ids LIKE '%,INBOX,%'", p.cutoff, include_starred)
         else:  # label:<name>
-            rows = _select(conn, p.sender, "1=1", p.cutoff, include_starred)
+            rows, _ = _select(conn, p.sender, "1=1", p.cutoff, include_starred)
         s.add(kind, len(rows))
         if not execute or not rows:
             continue

@@ -11,7 +11,7 @@ from .cluster import guess_company
 
 COLUMNS = [
     "sender", "name", "company", "top_keywords", "total_count", "count_last_90d", "last_seen", "is_mailing_list",
-    "has_one_click_unsub", "total_size_mb", "unread_count", "in_inbox_count", "sample_subject",
+    "has_one_click_unsub", "total_size_mb", "unread_count", "in_inbox_count", "protected_count", "attachment_count", "sample_subject",
     "suggested_action", "confidence", "action", "older_than",
 ]
 
@@ -26,7 +26,9 @@ WITH agg AS (
          MAX(has_one_click) AS one_click,
          COALESCE(SUM(size_estimate), 0) AS size,
          SUM(label_ids LIKE '%,UNREAD,%') AS unread,
-         SUM(label_ids LIKE '%,INBOX,%') AS inbox
+         SUM(label_ids LIKE '%,INBOX,%') AS inbox,
+         SUM(protected) AS prot,
+         SUM(has_attachment) AS att
   FROM messages GROUP BY sender_email),
 latest AS (
   SELECT sender_email, sender_name, subject,
@@ -78,6 +80,7 @@ def write_report(conn: sqlite3.Connection, path: str, now: float | None = None) 
                 datetime.fromtimestamp(r["last_seen"], timezone.utc).strftime("%Y-%m-%d"),
                 int(bool(r["is_list"])), int(bool(r["one_click"])),
                 round(r["size"] / 1_048_576, 2), r["unread"] or 0, r["inbox"] or 0,
+                r["prot"] or 0, r["att"] or 0,
                 _safe(r["subject"]),
                 s["action"] if s else "", f"{s['confidence']:.2f}" if s else "",
                 act, older,

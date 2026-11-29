@@ -1,0 +1,8 @@
+# Copy to protect.txt and edit. One rule per line; '#' starts a comment.
+# Always protected automatically: attachments, Sent, Drafts, Starred,
+# Google Photos album shares and Google Drive shares.
+sender:someone.important@example.com
+domain:myuniversity.edu
+keyword:passport
+keyword:contract
+query:from:mybank.com has:attachment

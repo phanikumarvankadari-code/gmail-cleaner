@@ -25,6 +25,11 @@ class RateLimiter:
                 return
             self._sleep((cost - self._tokens) / self.rate)
 
+    def slow_down(self, factor: float = 0.5, floor: float = 10.0) -> None:
+        """Halve the sustained rate after a per-minute quota hit (never below `floor` units/sec)."""
+        self.rate = max(floor, self.rate * factor)
+        self._tokens = 0.0
+
     def penalize(self) -> None:
         """Called after a 429: drop the bucket so we pause before the next request."""
         self._tokens = 0.0

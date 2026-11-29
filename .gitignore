@@ -9,3 +9,8 @@ token.json
 *.db-shm
 senders.csv
 .DS_Store
+protect.txt
+logs/
+backups/
+PAUSE
+*.lock

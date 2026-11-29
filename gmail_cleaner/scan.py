@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from email.header import decode_header, make_header
 from email.utils import parseaddr
 
@@ -38,8 +39,12 @@ def parse_message(resp: dict) -> dict:
 
 
 def run_scan(client, conn: sqlite3.Connection, query: str | None = None, limit: int | None = None,
-             batch_size: int = 50, show_progress: bool = True) -> dict:
-    """Returns {'fetched', 'skipped', 'gone'}. Safe to interrupt and re-run."""
+             batch_size: int = 50, show_progress: bool = True, deadline: float | None = None) -> dict:
+    """Returns {'fetched', 'skipped', 'gone', 'stopped_early'}. Safe to interrupt and re-run.
+
+    `deadline` is a time.time() value; the scan stops cleanly between batches once it passes.
+    """
+    stopped = False
     batch_size = max(1, min(batch_size, 100))  # Gmail batch limit is 100 calls
     have = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
     total = limit
@@ -56,6 +61,9 @@ def run_scan(client, conn: sqlite3.Connection, query: str | None = None, limit: 
             new = [i for i in ids if i not in seen]
             skipped += len(ids) - len(new)
             for part in db.chunks(new, batch_size):
+                if deadline is not None and time.time() > deadline:
+                    stopped = True
+                    break
                 if limit is not None:
                     part = part[: limit - fetched]
                 if not part:
@@ -65,8 +73,8 @@ def run_scan(client, conn: sqlite3.Connection, query: str | None = None, limit: 
                 fetched += len(results)
                 gone_n += len(gone)
                 bar.update(len(part))
-            if not token or (limit is not None and fetched + gone_n >= limit):
+            if stopped or not token or (limit is not None and fetched + gone_n >= limit):
                 break
     finally:
         bar.close()
-    return {"fetched": fetched, "skipped": skipped, "gone": gone_n}
+    return {"fetched": fetched, "skipped": skipped, "gone": gone_n, "stopped_early": stopped}
